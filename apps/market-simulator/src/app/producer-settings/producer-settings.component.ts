@@ -78,7 +78,12 @@ export class ProducerSettingsComponent {
     inject(DestroyRef).onDestroy(() => undefined);
   }
 
-  /** Applies the parsed entries: one command starts the clean new run. */
+  /**
+   * Applies the parsed entries: one command starts the clean new run, and
+   * the dashboard opens once that run is generating. An apply answered with
+   * any other condition keeps the settings destination open, the condition
+   * band carrying the failure.
+   */
   protected apply(): void {
     if (this.form.invalid) {
       return;
@@ -90,9 +95,12 @@ export class ProducerSettingsComponent {
         updatesPerBatch: Number(values.updatesPerBatch),
         batchIntervalMs: Number(values.batchIntervalMs),
       })
-      .then(() =>
-        this.router.navigateByUrl(`/${MARKET_DASHBOARD.path}`)
-      );
+      .then((result) => {
+        if (result.status !== 'running') {
+          return;
+        }
+        return this.router.navigateByUrl(`/${MARKET_DASHBOARD.path}`);
+      });
   }
 
   private entryControl(
