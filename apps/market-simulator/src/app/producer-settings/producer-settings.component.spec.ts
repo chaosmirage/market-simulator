@@ -1,7 +1,10 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideNoopAnimations } from '@angular/platform-browser/animations';
 import { Router } from '@angular/router';
-import { MARKET_PRODUCER_WORKER_CLIENT } from '../worker/worker-client';
+import {
+  MARKET_PRODUCER_WORKER_CLIENT,
+  type CommandResult,
+} from '../worker/worker-client';
 import { ProducerSettingsComponent } from './producer-settings.component';
 
 /**
@@ -16,19 +19,23 @@ interface AppliedSettings {
 
 /**
  * Test double for the worker client: it records every apply command the
- * page issues and answers with a settled round trip. Specs assert on the
- * recorded commands — what the page sent across the producer seam — so no
- * real worker is ever constructed.
+ * page issues and answers each with a settled round trip, by default one
+ * acknowledging a generating run. Specs assert on the recorded commands —
+ * what the page sent across the producer seam — so no real worker is ever
+ * constructed.
  */
 function createRecordingClient() {
   const appliedSettings: AppliedSettings[] = [];
-  let applyResult = Promise.resolve();
+  let applyResult: Promise<CommandResult> = Promise.resolve({
+    runId: 1,
+    status: 'running',
+  });
   return {
     appliedSettings,
-    setApplyResult(result: Promise<void>) {
+    setApplyResult(result: Promise<CommandResult>) {
       applyResult = result;
     },
-    apply(settings: AppliedSettings): Promise<void> {
+    apply(settings: AppliedSettings): Promise<CommandResult> {
       appliedSettings.push(settings);
       return applyResult;
     },
@@ -135,9 +142,9 @@ describe('the producer-settings destination form', () => {
   });
 
   it('returns to the dashboard after the applied settings succeed', async () => {
-    let finishApply!: () => void;
+    let finishApply!: (result: CommandResult) => void;
     client.setApplyResult(
-      new Promise<void>((resolve) => {
+      new Promise<CommandResult>((resolve) => {
         finishApply = resolve;
       })
     );
@@ -153,10 +160,21 @@ describe('the producer-settings destination form', () => {
     ]);
     expect(navigatedUrls).toEqual([]);
 
-    finishApply();
+    finishApply({ runId: 1, status: 'running' });
     await fixture.whenStable();
 
     expect(navigatedUrls).toEqual(['/']);
+  });
+
+  it('stays on the settings destination when the apply answers with the error condition', async () => {
+    client.setApplyResult(Promise.resolve({ runId: null, status: 'error' }));
+    await typeInto(entry(0), '12');
+
+    applyButton().click();
+    await fixture.whenStable();
+
+    expect(client.appliedSettings).toHaveLength(1);
+    expect(navigatedUrls).toEqual([]);
   });
 
   it('issues no producer command while values are only edited', async () => {
