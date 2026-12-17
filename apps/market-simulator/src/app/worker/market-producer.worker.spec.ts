@@ -40,6 +40,7 @@ const loaderState = vi.hoisted(() => ({
   runs: 0,
   wasm: null as unknown,
   failure: null as unknown,
+  pendingLoad: null as Promise<unknown> | null,
 }));
 
 vi.mock('../wasm/wasm-loader', () => ({
@@ -47,6 +48,9 @@ vi.mock('../wasm/wasm-loader', () => ({
     loaderState.runs += 1;
     if (loaderState.failure !== null) {
       return Promise.reject(loaderState.failure);
+    }
+    if (loaderState.pendingLoad !== null) {
+      return loaderState.pendingLoad;
     }
     return Promise.resolve(loaderState.wasm);
   }) as unknown as typeof import('../wasm/wasm-loader')['loadMarketGenerator'],
@@ -115,6 +119,12 @@ const TWO_INSTRUMENT_TRADE_A: ScriptedRecord = [
 const TWO_INSTRUMENT_TRADE_B: ScriptedRecord = [
   1, 5100, 10, 5098, 5100, 300, 200,
 ];
+const BID_NOT_BELOW_ASK_TRADE: ScriptedRecord = [
+  1, 5100, 10, 5100, 5100, 300, 200,
+];
+const UNKNOWN_INSTRUMENT_TRADE: ScriptedRecord = [
+  7, 5100, 10, 5098, 5100, 300, 200,
+];
 
 const START_SETTINGS = {
   instrumentCount: 2,
@@ -128,13 +138,20 @@ const REPLACEMENT_SETTINGS = {
   batchIntervalMs: 300,
 };
 
-function snapshotsOf(posted: readonly unknown[]) {
+function pushesOf(kind: string, posted: readonly unknown[]) {
   return posted.filter(
     (message) =>
       typeof message === 'object' &&
       message !== null &&
-      (message as { kind?: unknown }).kind === 'snapshot'
-  ) as Array<{ runId: number; rows: Array<Record<string, unknown>> }>;
+      (message as { kind?: unknown }).kind === kind
+  ) as Array<Record<string, unknown>>;
+}
+
+function snapshotsOf(posted: readonly unknown[]) {
+  return pushesOf('snapshot', posted) as Array<{
+    runId: number;
+    rows: Array<Record<string, unknown>>;
+  }>;
 }
 
 describe('market-producer worker message contract', () => {
@@ -174,6 +191,7 @@ describe('market-producer worker run lifecycle', () => {
     loaderState.runs = 0;
     loaderState.wasm = null;
     loaderState.failure = null;
+    loaderState.pendingLoad = null;
   });
 
   afterEach(() => {
@@ -362,26 +380,131 @@ describe('market-producer worker run lifecycle', () => {
     }
   });
 
-  it('surfaces a failed generation-module load as a typed error push rather than silence', async () => {
+  it('surfaces a failed generation-module load as a typed error push and acknowledges the command with the error condition', async () => {
     loaderState.failure = new Error('the producer artifact is missing');
     const scope = await installWorker();
 
     await startRun(scope);
     await vi.advanceTimersByTimeAsync(0);
 
-    const errorPushes = scope.posted.filter(
-      (message) =>
-        typeof message === 'object' &&
-        message !== null &&
-        (message as { kind?: unknown }).kind === 'error'
-    );
-    expect(errorPushes).toHaveLength(1);
-    const failure = errorPushes[0] as { runId: unknown; message: unknown };
-    expect(typeof failure.message).toBe('string');
-    expect(failure.message).toContain('missing');
-    expect(
-      failure.runId === null || typeof failure.runId === 'number'
-    ).toBe(true);
+    expect(scope.posted).toEqual([
+      { kind: 'error', runId: null, message: 'the producer artifact is missing' },
+      { kind: 'started', id: 1, runId: null, status: 'error' },
+    ]);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it('acknowledges both overlapping commands with a single error when their shared module load fails', async () => {
+    loaderState.failure = new Error('the producer artifact is missing');
+    const scope = await installWorker();
+
+    scope.send({ kind: 'start', id: 1, settings: START_SETTINGS });
+    scope.send({ kind: 'apply', id: 2, settings: REPLACEMENT_SETTINGS });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(loaderState.runs).toBe(1);
+    expect(scope.posted).toEqual([
+      { kind: 'started', id: 1, runId: null, status: 'initializing' },
+      { kind: 'error', runId: null, message: 'the producer artifact is missing' },
+      { kind: 'applied', id: 2, runId: null, status: 'error' },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('loads the module again for the next command after a failed load instead of inheriting the failure', async () => {
+    loaderState.failure = new Error('the producer artifact is missing');
+    const scope = await installWorker();
+    await startRun(scope);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(loaderState.runs).toBe(1);
+
+    loaderState.failure = null;
+    loaderState.wasm = createScriptedGenerationModule([
+      [TWO_INSTRUMENT_TRADE_A, TWO_INSTRUMENT_TRADE_B],
+    ]);
+    scope.send({ kind: 'apply', id: 2, settings: REPLACEMENT_SETTINGS });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(loaderState.runs).toBe(2);
+    expect(scope.posted).toContainEqual({
+      kind: 'applied',
+      id: 2,
+      runId: 2,
+      status: 'running',
+    });
+    expect(vi.getTimerCount()).toBe(2);
+  });
+
+  it('gives overlapping commands during the module load distinct run identities, and only the superseding apply initializes the module and arms timers', async () => {
+    let releaseLoad!: (module: unknown) => void;
+    loaderState.pendingLoad = new Promise<unknown>((resolve) => {
+      releaseLoad = resolve;
+    });
+    const generation = createScriptedGenerationModule([
+      [TWO_INSTRUMENT_TRADE_A, TWO_INSTRUMENT_TRADE_B],
+    ]);
+    const scope = await installWorker();
+
+    scope.send({ kind: 'start', id: 1, settings: START_SETTINGS });
+    scope.send({ kind: 'apply', id: 2, settings: REPLACEMENT_SETTINGS });
+    expect(scope.posted).toEqual([]);
+    releaseLoad(generation);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(loaderState.runs).toBe(1);
+    expect(scope.posted).toEqual([
+      { kind: 'started', id: 1, runId: null, status: 'initializing' },
+      { kind: 'applied', id: 2, runId: 2, status: 'running' },
+    ]);
+    expect(generation.inits).toHaveLength(1);
+    expect(generation.inits[0].instrumentCount).toBe(
+      REPLACEMENT_SETTINGS.instrumentCount
+    );
+    expect(vi.getTimerCount()).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(299);
+    expect(generation.batchesGenerated).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(generation.batchesGenerated).toBe(1);
+    for (const snapshot of snapshotsOf(scope.posted)) {
+      expect(snapshot.runId).toBe(2);
+    }
+  });
+
+  it.each([
+    {
+      label: 'a bid not below the ask',
+      batch: [TWO_INSTRUMENT_TRADE_A, BID_NOT_BELOW_ASK_TRADE],
+      message: 'generated update rejected: bid not below ask',
+    },
+    {
+      label: 'an unknown instrument',
+      batch: [TWO_INSTRUMENT_TRADE_A, UNKNOWN_INSTRUMENT_TRADE],
+      message: 'generated update names an unknown instrument',
+    },
+  ])(
+    'ends the run on $label instead of repeating the failure on every tick',
+    async ({ batch, message }) => {
+      const generation = createScriptedGenerationModule([batch]);
+      loaderState.wasm = generation;
+      const scope = await installWorker();
+      await startRun(scope);
+
+      await vi.advanceTimersByTimeAsync(START_SETTINGS.batchIntervalMs);
+
+      expect(pushesOf('error', scope.posted)).toEqual([
+        { kind: 'error', runId: 1, message },
+      ]);
+      expect(vi.getTimerCount()).toBe(0);
+      const snapshots = snapshotsOf(scope.posted);
+      expect(snapshots[snapshots.length - 1].rows[0]).toMatchObject({
+        volume: 30,
+      });
+
+      const postedAtFailure = scope.posted.length;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(scope.posted).toHaveLength(postedAtFailure);
+      expect(generation.batchesGenerated).toBe(1);
+    }
+  );
 });

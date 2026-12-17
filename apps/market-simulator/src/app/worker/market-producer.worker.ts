@@ -79,7 +79,11 @@ function checkRecord(record: MarketUpdateRecord): RecordCheck {
  * and both timers (batch acquisition at the configured interval, snapshot
  * publication on its own slower cadence). One engine serves the whole
  * worker; a replacement run re-initializes the module and clears the
- * analytics before the first result of the new run can be posted.
+ * analytics before the first result of the new run can be posted. Every
+ * command is acknowledged whatever its outcome: a run identity is allocated
+ * the moment a command arrives, an establishment a newer command supersedes
+ * during the module load is cut off once that load settles, and a failure
+ * of the run itself ends it instead of repeating on every tick.
  */
 class MarketProducerEngine {
   private runId: RunId = 0;
@@ -114,17 +118,31 @@ class MarketProducerEngine {
 
   // -- run establishment --------------------------------------------------
 
+  /**
+   * Establishes the clean run a start or apply command asks for. The run
+   * identity is allocated before the module load can yield, so overlapping
+   * commands during the load each hold a distinct identity; once the load
+   * settles, an establishment a newer command has superseded is cut off
+   * before it can initialize the module or arm timers. Both outcomes
+   * acknowledge the command, so its round trip always settles: the ack of a
+   * failed or superseded command carries a null run identity.
+   */
   private async establishRun(
     commandKind: 'start' | 'apply',
     requestId: number,
     settings: SimulationSettings
   ): Promise<void> {
     this.stopTimers();
-    const runId = this.runId + 1;
+    this.runId += 1;
+    const runId = this.runId;
+    const ackKind = commandKind === 'start' ? 'started' : 'applied';
     try {
       const generation = await this.ensureGenerationModule();
+      if (runId !== this.runId) {
+        this.acknowledge(ackKind, requestId, null);
+        return;
+      }
       generation.init(settings.instrumentCount, this.generationSeed(runId));
-      this.runId = runId;
       this.settings = settings;
       this.states = Array.from(
         { length: settings.instrumentCount },
@@ -132,38 +150,45 @@ class MarketProducerEngine {
       );
       this.status = 'running';
       this.startTimers();
-      this.out.postMessage({
-        kind: commandKind === 'start' ? 'started' : 'applied',
-        id: requestId,
-        runId,
-        status: this.status,
-      });
+      this.acknowledge(ackKind, requestId, runId);
     } catch (error) {
-      this.runId = runId;
-      this.status = 'error';
-      this.out.postMessage({
-        kind: 'error',
-        runId: null,
-        message:
+      if (runId === this.runId) {
+        this.status = 'error';
+        this.postError(
+          null,
           error instanceof Error
             ? error.message
-            : `the market producer could not start: ${String(error)}`,
-      });
+            : `the market producer could not start: ${String(error)}`
+        );
+      }
+      this.acknowledge(ackKind, requestId, null);
     }
   }
 
-  /** One generation module serves every run; it is loaded once. */
+  /**
+   * The one generation module every run shares. Concurrent callers await the
+   * same load; a failed load is not retained, so the next command loads
+   * again instead of inheriting the failure.
+   */
   private ensureGenerationModule(): Promise<GenerationModule> {
     if (this.generationModule !== null) {
       return Promise.resolve(this.generationModule);
     }
     if (this.moduleLoad === null) {
-      this.moduleLoad = loadGenerationModule().then((module) => {
-        this.generationModule = module;
-        return module;
-      });
+      this.moduleLoad = this.loadSharedModule();
     }
     return this.moduleLoad;
+  }
+
+  private async loadSharedModule(): Promise<GenerationModule> {
+    try {
+      const module = await loadGenerationModule();
+      this.generationModule = module;
+      return module;
+    } catch (error) {
+      this.moduleLoad = null;
+      throw error;
+    }
   }
 
   private generationSeed(runId: RunId): number {
@@ -215,6 +240,19 @@ class MarketProducerEngine {
     });
   }
 
+  /**
+   * Ends the active run on a failure it cannot recover from: both timers are
+   * cleared so nothing repeats on later ticks, the condition becomes error,
+   * one closing snapshot accounts for every record accepted before the
+   * failure, and the typed error push follows it.
+   */
+  private failRun(message: string): void {
+    this.stopTimers();
+    this.status = 'error';
+    this.publishSnapshot();
+    this.postError(this.runId, message);
+  }
+
   // -- timers and cadence --------------------------------------------------
 
   private startTimers(): void {
@@ -245,6 +283,13 @@ class MarketProducerEngine {
 
   // -- acquisition ---------------------------------------------------------
 
+  /**
+   * One acquisition tick: the batch is generated, decoded record by record,
+   * and folded into the analytics. The generator's output is untrusted at
+   * this boundary, so every record is checked before it can touch the
+   * cumulative totals, and the first violation ends the run with a typed
+   * error rather than corrupting state or repeating on every later tick.
+   */
   private generateOnce(): void {
     if (this.generationModule === null || this.settings === null) {
       return;
@@ -252,15 +297,11 @@ class MarketProducerEngine {
     const byteOffset = this.generationModule.generateBatch(
       this.settings.updatesPerBatch
     );
-    if (byteOffset < 0 || this.generationModule.recordCount() <= 0) {
-      this.out.postMessage({
-        kind: 'error',
-        runId: this.runId,
-        message: 'the generation module refused the requested batch',
-      });
+    const count = this.generationModule.recordCount();
+    if (byteOffset < 0 || count <= 0) {
+      this.failRun('the generation module refused the requested batch');
       return;
     }
-    const count = this.generationModule.recordCount();
     const words = new Uint32Array(
       this.generationModule.memory.buffer,
       byteOffset,
@@ -277,24 +318,13 @@ class MarketProducerEngine {
         bidQuantity: words[base + 5],
         askQuantity: words[base + 6],
       };
-      // The generator's output is untrusted bytes at this boundary: every
-      // record is checked before it can touch cumulative totals, and a
-      // violation surfaces as a typed error instead of corrupting state.
       if (update.instrumentId >= this.states.length) {
-        this.out.postMessage({
-          kind: 'error',
-          runId: this.runId,
-          message: 'generated update names an unknown instrument',
-        });
+        this.failRun('generated update names an unknown instrument');
         return;
       }
       const check = checkRecord(update);
       if (!check.ok) {
-        this.out.postMessage({
-          kind: 'error',
-          runId: this.runId,
-          message: `generated update rejected: ${check.reason}`,
-        });
+        this.failRun(`generated update rejected: ${check.reason}`);
         return;
       }
       applyMarketUpdate(this.states[update.instrumentId], update);
@@ -312,6 +342,25 @@ class MarketProducerEngine {
       })
     );
     this.out.postMessage({ kind: 'snapshot', runId: this.runId, rows });
+  }
+
+  /** Answers a command with the ack repeating its id and the engine's condition. */
+  private acknowledge(
+    kind: 'started' | 'applied',
+    requestId: number,
+    runId: RunId | null
+  ): void {
+    this.out.postMessage({
+      kind,
+      id: requestId,
+      runId,
+      status: this.status,
+    });
+  }
+
+  /** Pushes the typed error for a failure of the named run, or of no run. */
+  private postError(runId: RunId | null, message: string): void {
+    this.out.postMessage({ kind: 'error', runId, message });
   }
 }
 

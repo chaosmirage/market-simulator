@@ -8,6 +8,14 @@ the app-level run-state store both pages read, and the two routed
 destination pages — the live market dashboard and the producer settings
 form.
 
+## Commands
+
+```sh
+pnpm exec nx build market-simulator
+pnpm exec nx test market-simulator
+pnpm exec nx lint market-simulator
+```
+
 ## Key pieces
 
 - `destinations.ts` - the destination inventory. Each record names one
@@ -41,7 +49,9 @@ form.
   in Material form fields with hint and error text; a derived nominal-rate
   reading that re-derives as entries change; and the Apply button, disabled
   unless the whole form is valid, which starts a new run through the worker
-  client. Editing never reaches the running producer.
+  client and opens the dashboard once that run is generating — an apply
+  answered with the error condition leaves the settings open. Editing
+  never reaches the running producer.
 - `destination-identification/` - the one-row identification block each
   page presents on arrival: the destination's display title.
 - `shell-navigation.spec.ts` - pins the page identification, the single

@@ -8,6 +8,14 @@ worker is the authoritative owner of run state — active settings,
 per-instrument analytics, and the monotonic run id — so the UI thread only
 renders what the worker pushes.
 
+## Commands
+
+```sh
+pnpm exec nx build market-simulator
+pnpm exec nx test market-simulator
+pnpm exec nx lint market-simulator
+```
+
 ## Key pieces
 
 - `worker-contract.ts` - the complete message vocabulary crossing the
@@ -33,17 +41,21 @@ renders what the worker pushes.
   isolation between instruments by importing the module directly.
 - `market-producer.worker.ts` - the worker entry, compiled as its own
   bundle. It validates every request, owns the monotonic run id (allocated
-  on start and apply, stamped on every push), and runs two timers: the
-  acquisition interval that calls the generator with the configured batch
-  size and folds the decoded records into the analytics, and a 250 ms
-  publication loop that posts the current metric snapshot. Pause clears
-  both timers and flushes one final snapshot accounting for every
-  pre-pause event; resume re-arms after one full interval with no catch-up
-  generation; apply re-initializes the wasm module, clears the analytics,
-  allocates the next run id, and leaves generation running even when the
-  previous run stood paused. Messages stamped with a stale run id are
-  dropped worker-side; a wasm load failure surfaces as a typed error push,
-  never a silent hang.
+  when start or apply arrives, stamped on every push), and runs two
+  timers: the acquisition interval that calls the generator with the
+  configured batch size and folds the decoded records into the analytics,
+  and a 250 ms publication loop that posts the current metric snapshot.
+  Pause clears both timers and flushes one final snapshot accounting for
+  every pre-pause event; resume re-arms after one full interval with no
+  catch-up generation; apply re-initializes the wasm module, clears the
+  analytics, and leaves generation running even when the previous run
+  stood paused. Every command is acknowledged, so no round trip hangs: an
+  establishment superseded during the module load is cut off once the load
+  settles and acked with a null run id; a failed load is acked with the
+  error condition, pushed as a typed error, and not retained, so the next
+  command loads again. A refused record ends the run: timers cleared,
+  error condition, one closing snapshot, one error push. Stale-run pushes
+  are dropped worker-side.
 - `worker-client.ts` - `MarketProducerWorkerClient` wraps the boundary for
   the application: promise-returning command methods that settle on their
   correlated acks, and typed push listeners for snapshots, status, and
@@ -56,8 +68,11 @@ renders what the worker pushes.
   driving the installed handler against a stubbed scope with the wasm
   loader mocked and timers faked: batch cadence, the final snapshot on
   pause, totals preserved across pause/resume, the clean reset on apply,
-  stale-run rejection, typed init failure, and no surviving timer from a
-  replaced run. No real Worker global, no real wasm, no real-time waits.
+  stale-run rejection, typed init failure, no surviving timer from a
+  replaced run, overlapping commands during a held load getting distinct
+  ids with only the superseding one arming timers, the load retried after
+  a failure, and a refused record ending the run after one error push. No
+  real Worker global, no real wasm, no real-time waits.
 
 ## How to extend safely
 
